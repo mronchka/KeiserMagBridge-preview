@@ -41,9 +41,11 @@ var DEMO_V35 = DEMO_V34 && params.get('v34') !== '1'; // demo: v3.5 (#R,g gear r
 var CAPTURE_KEY = 'm3bridge.capture';
 function capturePref() { try { return localStorage.getItem(CAPTURE_KEY) === 'auto' ? 'auto' : 'press'; } catch (e) { return 'press'; } }
 function setCapturePref(m) { try { localStorage.setItem(CAPTURE_KEY, m); } catch (e) {} }
+var DEMO_V36 = DEMO_V35 && params.get('v36') === '1'; // demo: &v36=1 answers as v3.6 (a redo is averaged in; the list goes by the F lines alone)
 var DEMO_NSTUCK = params.get('nstuck') === '1';       // demo v3.3: N,stuck once at point 5
 var DEMO_REST = params.get('rest') === '1';           // demo v3.3: short pedalling breaks while calibrating (flag O)
 var DEMO_REVIEW = params.get('review') === '1';       // demo v3.2: the check flags up point 20 and down point 23 after saving
+var DEMO_FLAGS = (params.get('flags') || '').split(',').filter(function (k) { return /^[ud]\d+$/.test(k); });   // demo: &flags=u9,u10,d14: the check flags these until they are redone
 var DEMO_BEHIND = params.get('behind') === '1';       // demo v3.2: point 7 overshot: N,behind + U + B at point 8
 var DEMO_STUBBORN = params.get('stubborn') === '1';   // demo v3.2 (with &review=1): gear 20 stays flagged after redos
 
@@ -69,6 +71,7 @@ var BOTTOM_FLASH_MS = 2500;  // ... the bottom (point 1) longer: it is taken mom
 // [v3.2] down pass: down points 23 .. 2 (step 22 .. 1); point 24 has no down reading
 var DOWN_FIRST_STEP = 22;
 var DOWN_POINTS = 22;
+var OFFPATH_HOLD_MS = 2500;  // flag H: the bridge keeps the last gear for its first 2 s only (until the next pedal turn), then uses the live reading
 var UNCAL_HOLD_MS = 2000;    // once calibrated was seen, "Not calibrated" needs 2 s of uncalibrated S lines
 var EDIT_TIMEOUT_MS = 8000;  // [v3.2] no E line after a # command: give up waiting
 // [v3.5] #R,g: a whole gear redone by taps, in stages g1 (tap in the gear below), g2 (where it first
@@ -152,6 +155,9 @@ var state = {
   v33: false,          // [v3.3] S lines carry the flow step and step count (16 fields)
   newerLines: 0,       // [v3.3] status lines longer than this page knows (a newer bridge)
   place: null,         // [v3.3] step 1 on screen: {x: last X line, xOn: we switched the stream on}
+  v36: false,          // [v3.6] the bridge merges both passes and averages a redo with the readings before it
+  ownRead: false,      // [v3.6] the next quiet readback is this run's own (averaged), not another calibration
+  sweepTap: false, sweepSent: null,   // (issue 4) the circle ends each half of the sweep: may it be tapped, and the last tap {pass, at}
   sweepNexts: 0,       // [v3.3] Next taps during the sweep (0 = going up, 1 = coming down)
   survey: null,        // [v3.3] Z line: {noise, pathLen, spot, offMedian, verdict}
   upSaved: false,      // [v3.3] checkpoint: the up pass is saved; waiting for "Continue down" or "Later"
@@ -169,6 +175,9 @@ var state = {
   calSeen: false,      // a calibrated S line was seen on this connection
   uncalSince: 0,       // first of the current run of uncalibrated S lines
   lastGear: 0,         // last calibrated gear
+  saveAt: 0,           // the last undo or go-back: the bridge may be writing its flash (#13)
+  offSince: 0,         // first of the current run of S lines with flag H (off the calibrated path)
+  movedStart: false,   // "Moved the bridge? Start over": tell the bridge (#M) when that calibration starts
   lastTurn: null,      // last T line
   tShown: 0            // T lines logged since Turns was last toggled
 };

@@ -185,6 +185,7 @@ function onS(p) {
   // uncalibrated lines once calibrated has been seen on this connection.
   if (gear > 0 && flags.V) { state.calSeen = true; state.uncalSince = 0; state.lastGear = gear; }
   else if (!state.uncalSince) state.uncalSince = state.sAt;
+  if (!flags.H) state.offSince = 0; else if (!state.offSince) state.offSince = state.sAt;
   // [v3.2] N,behind and the overshoot redo belong to one point
   if (state.behind && (state.behind.step !== s.step || state.behind.pass !== s.pass || cal === 0)) state.behind = null;
   if (state.nstuck && (state.nstuck.step !== s.step || state.nstuck.pass !== s.pass || cal === 0)) state.nstuck = null;
@@ -197,9 +198,18 @@ function onS(p) {
     !(state.v33 && s.flow !== 4 && s.flow !== 5);   // [v3.3] only on the gear steps
   if (!stallable) { state.stallSince = 0; state.stallKey = ''; }
   else if (!state.stallSince || state.stallKey !== s.pass + s.step) { state.stallSince = state.sAt; state.stallKey = s.pass + s.step; }
-  if (gearPass(s.pass) && gearPass(prevPass) && s.pass > prevPass) state.gearStageAt = Date.now();   // [v3.5] on to the next stage: "Got it"
+  // [v3.5] the next gear up: the lever is already in its first spot, so the page taps for the rider
+  // (the bridge still checks that it is there; if not, the circle asks as usual)
+  if (s.pass === 'g1' && cal === 1 && !flags.I && state.chainTap === s.step + 1) {
+    state.chainTap = 0; state.chainKey = s.pass + s.step;
+    state.pressSentAt = Date.now(); state.pressKey = state.chainKey;
+    send('n');
+  } else if (state.chainKey && state.chainKey !== s.pass + s.step) state.chainKey = '';
+  if (gearPass(s.pass) && gearPass(prevPass) && s.pass > prevPass) {   // [v3.5] on to the next stage: "Got it"
+    state.gearStageAt = Date.now();
+    if (prevPass === 'g1' || prevPass === 'g3') cue('saved');   // (the two stages with no C line)
+  }
   if (s.pass === 'd' && cal !== 0 && cal !== 7 && (prevPass === 'u' || prevCal === 7)) {
-    toast('Top done. Now back down, one gear at a time');
     try { if (navigator.vibrate) navigator.vibrate([60, 60, 60]); } catch (e) {}
   }
   if (cal === 5 && prevCal !== 5) {
@@ -314,6 +324,7 @@ function onC(p) {
   if (state.redo === point) state.redo = 0;                            // redone
   setTimeout(render, state.capturedFlashMs + 50);
   try { if (navigator.vibrate) navigator.vibrate(40); } catch (e) {}
+  if (point < TOTAL_POINTS || !state.v32) cue('saved');   // (the worked-out top comes with gear 24)
   renderPoints();
   render();
   return true;
@@ -336,6 +347,7 @@ function onCDown(p) {
   if (state.redo === point && state.redoPass === 'd') state.redo = 0;
   setTimeout(render, CAPTURE_FLASH_MS + 50);
   try { if (navigator.vibrate) navigator.vibrate(40); } catch (e) {}
+  cue('saved');
   renderPoints();
   render();
   return true;
@@ -353,6 +365,7 @@ function gearPointCaptured(pass, pt) {
   if (state.stuck && state.stuck.point === pt.point) state.stuck = null;
   setTimeout(render, CAPTURE_FLASH_MS + 50);
   try { if (navigator.vibrate) navigator.vibrate(40); } catch (e) {}
+  cue('saved');
   render();
   return true;
 }
@@ -529,12 +542,15 @@ function onK(p) {
   if (r.ok && !r.edit && flowAt === 4 && !state.learnFailed) {
     r.down = -1;             // the down pass hasn't started yet: nothing to say about it
     state.upSaved = true;
+    if (sNow && sNow.flags.T) setTapsKnown();
     state.fixHold = true;    // flagged gears wait until the down pass is done (or Later)
-    setFlowRecord({ downDone: false, checkDone: false });
+    setFlowRecord({ downDone: false, checkDone: false, reads: {} });
     try { if (navigator.vibrate) navigator.vibrate([60, 60, 60, 60, 120]); } catch (e) {}
+    cue('done');
   } else if (r.ok && !r.edit && v33 && state.learnFailed) {
     setFlowRecord({ downDone: true, checkDone: false });   // hold-still method: no down pass to come back for
   } else if (r.ok && !r.edit && flowAt === 5) {
+    cue('done');
     state.upSaved = false;
     state.fixHold = false;
     if (state.stopSent) state.fixPaused = true;   // the rider stopped it (x / Finish without the down pass): flagged gears wait on the gear list (#117)
@@ -548,6 +564,10 @@ function onK(p) {
     // Edited (or finished the down pass of) a calibration this page didn't watch being made, e.g.
     // after a reload or with #D: read the stored one back once the F list is in, instead of
     // saving a partial copy.
+    state.wantReadback = true;
+  } else if (r.ok && !r.edit && state.v36 && flowAt === 5) {
+    // [v3.6] at the same spot the bridge averages this run with the one before: what it stored isn't what the
+    // C lines said. Read it back once the F list is in, and save that. (After the up pass alone: on Later.)
     state.wantReadback = true;
   } else {
     try {
@@ -630,7 +650,14 @@ function onF(p) {
       // #11 improve pass: the gear just redone leaves the queue (it comes back if the bridge still flags it)
       var rest = improveQueue.filter(function (it) { return fixKey(it) !== state.improveLast && 'g' + itemGear(it) !== state.improveLast; });
       var picked = state.improving && state.improving.picked;   // #90: a gear the rider picked: only that gear
-      flagged.forEach(function (it) {
+      // [v3.5] by taps: exactly the gears the rider was told, once each. A neighbour the check flags on the way
+      // isn't pulled in (that never ends); the list at the end shows it.
+      // And a gear that looks good now (the redo next to it was enough) is left out.
+      if (state.v35 && !picked && !(state.improving && state.improving.refine)) {
+        var qNow = gearQuality();
+        rest = rest.filter(function (it) { return qNow[itemGear(it)].level > 0; });
+      }
+      if (!state.v35) flagged.forEach(function (it) {
         if ((state.keptEdges || {})[fixKey(it)]) return;   // #53: kept as it is
         if (picked && itemGear(it) !== picked) return;
         if (state.improving && state.improving.guessOnly) return;   // (#102: a guess pass doesn't turn into a redo)
@@ -642,7 +669,8 @@ function onF(p) {
       if (rb && state.improveSaved) {
         // what the redo did: the rider sees it and picks what's next
         var gq = gearQuality()[rb.gear];
-        if (gq.level === 0) {   // good now: say so, and carry on
+        if (state.v35) fixNext();   // (the circle says it's saved; the list or the gear's own sheet says how it looks)
+        else if (gq.level === 0) {   // good now: say so, and carry on
           toast('Gear ' + rb.gear + ' looks good now ✓');
           fixNext();
         } else {   // still not right: the rider decides (try again, the best guess, or keep it)
@@ -698,7 +726,7 @@ function onE(p) {
   // [v3.4] the firmware version (#V) and the capture mode (#A): not edits
   var vm = kind === 'ok' ? /^v3\.(\d+)$/.exec(text) : null;
   if (vm) {
-    state.v34 = +vm[1] >= 4; state.v35 = +vm[1] >= 5; state.vAskedAt = 0;
+    state.v34 = +vm[1] >= 4; state.v35 = +vm[1] >= 5; state.v36 = +vm[1] >= 6; state.vAskedAt = 0;
     logLine('Firmware ' + text + '.', 'sys');
     if (state.v34) sendCmd('#A,' + capturePref());
     if (state.v35) sendCmd('#H,' + (state.view === 'console' ? 1 : 0));   // [v3.5] the bridge's own text only while the Console is open
@@ -729,7 +757,7 @@ function onE(p) {
     if (ed) {
       clearTimeout(ed.timer);
       ed.okd = true;   // K follows
-      if (ed.kind === 'R') { state.redoStash = null; state.improveSaved = state.improveLast; gearPendingApply(); if (state.improving) state.improving.savedAny = true; }   // (#74: saved, even if its K is lost)
+      if (ed.kind === 'R') { state.redoStash = null; state.improveSaved = state.improveLast; gearPendingApply(); if (state.improving) { state.improving.savedAny = true; noteRedo(ed); } }   // (#74: saved, even if its K is lost)
       if (ed.kind === 'G') (state.guessed = state.guessed || {})[ed.pass === 'd' ? ed.point - 1 : ed.point] = true;   // (#111)
       // A guess isn't sent back as a C line: apply it here so the saved copy matches the bridge.
       if (ed.kind === 'G' && ed.g && fin(ed.g.x)) {
@@ -738,7 +766,7 @@ function onE(p) {
         state[list].push({ point: ed.point, x: ed.g.x, y: ed.g.y, z: ed.g.z });
         renderPoints();
       }
-      toast(text === 'save failed' ? 'Changed, but not stored on the bridge: flash write failed'
+      if (text === 'save failed' || !(ed.kind === 'R' && ed.pass === 'g')) toast(text === 'save failed' ? 'Changed, but not stored on the bridge: flash write failed'
         : ed.kind === 'R' ? 'Redone and saved' : 'Best guess used and saved');
     }
     logLine('Edit done' + (text ? ' (' + text + ')' : '') + '.', 'sys');
@@ -761,6 +789,18 @@ function onE(p) {
   return true;
 }
 
+// A gear redone in this Improve pass: how often (the sheet stops recommending it after two), and where the
+// lever was left (coming back down into that gear: the first spot of the gear above)
+function noteRedo(ed) {
+  if (ed.pass !== 'g') return;
+  var g = ed.point;
+  (state.redoCount = state.redoCount || {})[g] = (state.redoCount[g] || 0) + 1;
+  state.improving.done = (state.improving.done || []).concat(g);
+  var reads = (flowRecord() || {}).reads || {}; reads[g] = (reads[g] || 0) + 1;
+  setFlowRecord({ reads: reads });   // (Refine takes the gears read least often)
+  state.redoLast = g + 1 <= TOTAL_POINTS - 2 ? { gear: g, at: Date.now() } : null;
+}
+
 // A,<reason>
 function onA(p) {
   var reason = p.slice(1).join(',').trim();
@@ -772,6 +812,10 @@ function onA(p) {
     logLine('Redo cancelled: ' + (reason || 'no reason given') + '. The saved calibration is unchanged.', 'sys');
     redoNotSaved();
     if (state.fixAfter) redoStopped();
+    else if (state.v35 && state.improving) {   // (x: out of the whole pass, back to the gears; what was redone stays)
+      state.review = null; state.fixPaused = false;
+      openGearList();
+    }
     else { toast('Redo cancelled'); if (reviewItems().length) state.fixPaused = true; }
     renderReview();
     render();
@@ -791,8 +835,9 @@ function onA(p) {
   onbIdx = 0;
   state.fixHold = false; state.upSaved = false;
   logLine('Calibration aborted: ' + state.result.reason, 'sys');
-  if (/cancel/i.test(state.result.reason)) toast('Stopped. The points so far are under Saved runs.');   // (#116)
   state.result.recordId = savePartialCal('aborted: ' + state.result.reason);
+  // (#116; only what was really saved: a run stopped before its first point saves nothing)
+  if (/cancel/i.test(state.result.reason)) toast(state.result.recordId ? 'Stopped. The points so far are under Saved runs.' : 'Stopped. Nothing changed.');
   renderResult();
   renderBadge();
   return true;
@@ -820,11 +865,13 @@ function onU(p) {
   if (!wasStuck && b && Date.now() - b.at < 5000 && (down ? b.pass === 'd' && step === b.step + 1 : b.pass === 'u' && step === b.step - 1)) {
     state.overshoot = { pass: down ? 'd' : 'u', step: step };
     pointStat(down ? 'd' : 'u', step + 1, 'back');   // (#11 quality)
+    cue('look');
     try { if (navigator.vibrate) navigator.vibrate([150, 80, 150]); } catch (e) {}
   }
   state.stuck = null;
   state.behind = null;
   state.stallSince = 0;
+  if (down) state.saveAt = Date.now();   // (#13)
   if (state.w) state.w.resolved = true;
   // Down pass: point step+1 is being measured again, so only the points above it remain.
   if (down) state.downPoints = state.downPoints.filter(function (q) { return q.point > step + 1; });
@@ -857,7 +904,7 @@ function onL(p) {
   state.learnWhy = ok ? '' : reason || 'no reason given';
   logLine(ok ? 'Crank learned: ' + (p[2] || '?') + ' turns at ' + (p[3] || '?') + ' rpm, dip ' + (p[4] || '?') + ' µT'
     : 'Crank not found (' + (reason || 'no reason given') + '). Continuing with the hold-still method.', 'sys');
-  if (!ok) toast('Crank not found: ' + learnWhyText());
+  if (!ok) toast('Couldn’t read your pedalling: ' + learnWhyText());
   render();
   return true;
 }
@@ -873,7 +920,7 @@ function onW(p) {
   pointStat(state.s && (state.s.pass === 'd' || state.s.pass === 'rd' || state.s.pass === 'g4') ? 'd' : 'u', point, 'w');   // (#11 quality)
   logLine('Point ' + point + ': still changing (the check turn moved ' + fmt(state.w.drift, 1) + ' \u00b5T further, creep ' +
     fmt(state.w.creep, 1) + ' \u00b5T). Waiting for the lever to settle.', 'sys');
-  if (fresh) { try { if (navigator.vibrate) navigator.vibrate([150, 80, 150]); } catch (e) {} }
+  if (fresh) { try { if (navigator.vibrate) navigator.vibrate([150, 80, 150]); } catch (e) {} cue('look'); }
   render();
   return true;
 }
@@ -885,7 +932,7 @@ function onP(p) {
   var fresh = !state.stuck || state.stuck.point !== point;
   state.stuck = { point: point };
   logLine('Point ' + point + ': the reading kept changing for 15 s. Redo it or capture it anyway.', 'sys');
-  if (fresh) { try { if (navigator.vibrate) navigator.vibrate([200, 100, 200]); } catch (e) {} }
+  if (fresh) { try { if (navigator.vibrate) navigator.vibrate([200, 100, 200]); } catch (e) {} cue('look'); }
   render();
   return true;
 }
@@ -904,8 +951,10 @@ function onN(p) {
   if (r === 'notmoved' && pressOn) {
     // [v3.4] measured where the last gear was saved: say so next to the circle (a second tap saves it anyway)
     state.pressSentAt = 0;
+    if (state.chainKey && state.chainKey === s0.pass + s0.step) { state.chainKey = ''; render(); return true; }   // (the page's own tap: no fuss, the circle asks for it)
     state.pressRefused = { key: s0.pass + s0.step, at: Date.now() };
     try { if (navigator.vibrate) navigator.vibrate([80, 60, 80]); } catch (e) {}
+    cue('refused');
     render();
     return true;
   }
@@ -956,6 +1005,8 @@ function onCalStarted() {
   state.result = null; state.resultHidden = false; state.noAutoCheck = false; state.stopSent = false;
   state.downResumePending = false; state.qRetried = false; state.awaitK = false; state.lastFlags = [];
   state.pointStats = {}; state.gearList = null; state.improving = null; state.homeWalk = false; state.homeSel = 0;
+  state.ownRead = false;
+  state.redoCount = {}; state.redoLast = null; state.chainTap = 0; state.chainKey = '';
   state.checkMisses = {}; state.keptEdges = {}; state.improvedGears = null; state.homeShownBefore = false;
   state.homeRead = false; state.homeRecordId = null; state.homeAsked = false; state.homeTries = 0;   // #46
   forgetCalRecord();
@@ -1045,7 +1096,8 @@ function quietFList() {
 }
 // The page's copy of a calibration read back from the bridge: points, down points, and how each
 // point went (from the matching saved file on this phone, if there is one).
-function adoptStoredCal(q, ours) {   // ours: the page's own readback of this run or edit (#70: never another calibration)
+function adoptStoredCal(q, ours) {
+  ours = ours || !!state.ownRead; state.ownRead = false;   // ([v3.6] this run's averages, after Later)   // ours: the page's own readback of this run or edit (#70: never another calibration)
   var key = function (a) { return a.map(function (x) { return x.point + ':' + fmt(x.x, 1) + ',' + fmt(x.y, 1) + ',' + fmt(x.z, 1); }).sort().join('|'); };
   var changed = key(q.points) !== key(state.points) || key(q.down) !== key(state.downPoints);
   // another calibration (not this one with a point or two redone): more than 2 points differ
@@ -1060,6 +1112,7 @@ function adoptStoredCal(q, ours) {   // ours: the page's own readback of this ru
   }
   if (changed && (other || !had)) {
     // another calibration than the page knew (or the first one it reads): nothing carried over from before
+    state.redoCount = {}; state.redoLast = null; state.chainTap = 0; state.chainKey = '';
     state.checkMisses = {}; state.keptEdges = {}; state.improvedGears = null; state.lastFlags = [];
   }
   if (other) {

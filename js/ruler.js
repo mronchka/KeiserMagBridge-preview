@@ -74,6 +74,7 @@ function gearStory(g) {
     : 'Where gear ' + g + ' starts is off to one side of the line the other gears make.';
   else if (flag('pair') || flag('updown')) v = 'Going up and coming down, gear ' + g + ' changes at quite different spots.';
   else if (flag('prior')) v = 'Gear ' + g + ' has moved since your last calibration.';
+  else if (q.level === 0 && boardJudges()) v = 'The bridge is happy with it, going up and coming down.';
   else if (q.level === 0) v = 'Looks right' + (fin(pct) ? ': a normal size' : '') + ', and in line with the gears around it.';
   else if (has('narrow') && fin(pct)) v = 'Gear ' + g + ' is about ' + pct + '% of the usual size, so a small nudge of the lever skips it.';
   else if (has('gap')) v = 'Going up and coming down, gear ' + g + ' changes at quite different spots.';
@@ -90,7 +91,7 @@ function gearStory(g) {
 
 // The picture: absolutely placed boxes in #rulerViz (its own width), like the design's ruler.
 function drawRuler(story) {
-  var box = $('rulerViz'), W = box.clientWidth || 345, H = 128;
+  var box = $('rulerViz'), W = box.clientWidth || 345, H = story.ghost ? 128 : 112;
   var s = story.s, g = story.g, col = ['var(--ok)', 'var(--warn)', 'var(--bad)'][story.level];
   var fill = ['var(--ok)', 'var(--warn-fill)', 'var(--bad)'][story.level], ink = ['var(--ok-ink)', 'var(--warn-ink)', 'var(--bad-ink)'][story.level];
   var ks = Object.keys(s).map(Number).sort(function (a, b) { return a - b; });
@@ -100,14 +101,14 @@ function drawRuler(story) {
   var hi = fin(s[g + 1]) ? s[g + 1] : lo + story.medw;
   var pad = Math.max(story.medw * 1.6, (hi - lo) * 0.8, 1);
   var a = lo - pad, b = hi + pad, sc = W / (b - a), X = function (v) { return (v - a) * sc; };
-  var html = '', TY = 34, TH = 34;
+  var html = '', TY = 26, TH = 44;
   function el(css, text) { html += '<div class="rz" style="' + css + '">' + (text ? esc(text) : '') + '</div>'; }
   for (var i = 0; i < ks.length - 1; i++) {
     var k = ks[i], k2 = ks[i + 1];
     if (s[k2] < a || s[k] > b) continue;
     var x1 = X(s[k]) + 1.5, w = Math.max(4, X(s[k2]) - 1.5 - x1);
     var single = k2 === k + 1, sel = single && k === g, merged = !single && g >= k && g < k2;
-    el('left:' + x1 + 'px;top:' + TY + 'px;width:' + w + 'px;height:' + TH + 'px;border-radius:6px;' +
+    el('left:' + x1 + 'px;top:' + TY + 'px;width:' + w + 'px;height:' + TH + 'px;border-radius:10px;' +
       'background:' + (sel ? fill : 'var(--surface2)') + ';' + (merged ? 'border:2px solid ' + col + ';background-image:repeating-linear-gradient(135deg,var(--line) 0 2px,transparent 2px 6px);' : '') +
       'color:' + (sel ? ink : 'var(--muted)') + ';line-height:' + TH + 'px;font-weight:' + (sel ? 700 : 600),
       single ? (w >= 18 ? String(k) : '') : (w >= 56 ? k + '–' + (k2 - 1) + ' ?' : (w >= 14 ? '?' : '')));
@@ -119,8 +120,8 @@ function drawRuler(story) {
   }
   if (story.off && fin(s[g])) {
     var xo = X(s[g]);
-    el('left:' + (xo - 1) + 'px;top:10px;width:0;height:' + (TY - 10) + 'px;border-left:1px dashed ' + col);
-    el('left:' + (xo - 6) + 'px;top:2px;width:12px;height:12px;border-radius:6px;background:' + col);
+    el('left:' + (xo - 1) + 'px;top:6px;width:0;height:' + (TY - 6) + 'px;border-left:1px dashed ' + col);
+    el('left:' + (xo - 6) + 'px;top:0;width:12px;height:12px;border-radius:6px;background:' + col);
     el('left:' + (xo + 10) + 'px;top:0;width:110px;height:16px;text-align:left;color:' + col + ';font-weight:700', 'off the line');
   }
   story.guesses.forEach(function (gs) {
@@ -176,7 +177,7 @@ function renderGearSheet() {
   var flagsG = (state.lastFlags || []).filter(function (f) { return itemGear(f) === g && fin(f.gx); });
   var canRedo = gearRedoEdges(g).length > 0;
   var live = connected && (!!state.homeRead || !!state.gearList);   // (#103: not on a remembered copy)
-  var key = JSON.stringify([g, story.level, story.verdict, flagsG.length, live, canRedo, $('rulerViz').clientWidth, story.guessed]);
+  var key = JSON.stringify([g, story.level, story.verdict, flagsG.length, live, canRedo, $('rulerViz').clientWidth, story.guessed, (state.redoCount || {})[g] || 0, JSON.stringify(state.keptEdges || {})]);
   if (key === sheetKey) return;
   sheetKey = key;
   $('gsTitle').textContent = 'Gear ' + g;
@@ -188,11 +189,21 @@ function renderGearSheet() {
   // Redo: the main button when the gear is flagged; the best guess when the bridge has one; a check ride
   var redo = $('gsRedo'), guess = $('gsGuess'), check = $('gsCheck');
   redo.textContent = story.unread ? 'Read it again' : 'Redo gear ' + g;
-  redo.className = 'btn ' + (story.level && !story.guessed ? 'primary' : 'secondary') + ' wide';
+  // redone twice and still flagged: another try is unlikely to change it. The best guess, or leaving it, comes first
+  var tired = !!story.level && !story.guessed && !story.unread && ((state.redoCount || {})[g] || 0) >= 2;
+  var es = gearQuality()[g].edges, keptAll = es.length > 0 && es.every(function (e) { return (state.keptEdges || {})[e.pass + e.point]; });
+  if (tired) $('gsVerdict').textContent = story.verdict + ' Redone twice: another try is unlikely to change it.';
+  if (keptAll) $('gsVerdict').textContent = story.verdict + ' You chose to leave it.' + (flagsG.length ? ' The bridge uses its own best guess here.' : '');
+  setHidden('gsKeep', !tired || keptAll || !es.length);
+  $('gsKeep').className = 'btn wide ' + (flagsG.length ? 'secondary' : 'primary');
+  guess.className = 'btn ' + (tired && flagsG.length ? 'primary' : 'secondary');
+  redo.className = 'btn ' + (story.level && !story.guessed && !tired && !keptAll ? 'primary' : 'secondary') + ' wide';
   check.className = 'btn ' + (story.guessed ? 'primary' : 'secondary');   // (#111: a guess is checked on a ride)
   setHidden('gsNote', live);   // (#109: why the buttons are off)
   setHidden('gsRedo', !canRedo && !story.unread);
   setHidden('gsGuess', !flagsG.length || story.unread);
+  var hint = state.v36 && canRedo && !story.unread ? 'A redo is averaged with the readings before it.' : 'Check on a ride: pedal in this gear and say what the console shows.';
+  if ($('gsHint').textContent !== hint) $('gsHint').textContent = hint;
   redo.disabled = guess.disabled = check.disabled = !live;
 }
 // Redo / best guess / a check ride of just this gear, from the sheet
@@ -216,6 +227,13 @@ function sheetGuess() {
     return { pass: x.pass, point: x.point, reason: x.reason, gx: x.gx, gy: x.gy, gz: x.gz, gear: g, action: 'guess' };
   }), source: 'improve' };
   fixAction('guess');
+  render();
+}
+// Leave it for now: Improve stops offering it. Only the page changes: the bridge goes on using its best guess for a flagged point
+function sheetKeep() {
+  var g = state.sheetGear;
+  gearQuality()[g].edges.forEach(keepAsIs);
+  closeGearSheet();
   render();
 }
 function sheetCheck() {

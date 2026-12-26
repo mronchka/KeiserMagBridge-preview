@@ -164,6 +164,7 @@ function reconnect() {
 function onGattDisconnected() {
   rxChar = null;
   linkGen++;
+  if (!userDisconnect && state.conn === 'connected') cue('lost');
   var msg = userDisconnect ? 'Disconnected.' : 'Connection lost. Tap Reconnect.';
   userDisconnect = false;
   if (state.conn !== 'connecting') setConn('disconnected', msg, false);
@@ -181,27 +182,33 @@ function disconnect() {
 function setConn(c, msg, isErr) {
   var was = state.conn, hadS = !!state.s;   // (state.s is cleared below when the link drops)
   state.conn = c;
-  var dot = $('connDot'), txt = $('connText'), card = $('connCard'), btn = $('connectBtn'), cm = $('connMsg'), hb = $('hdrBtn');
+  var dot = $('connDot'), txt = $('connText'), card = $('connCard'), btn = $('connectBtn'), cm = $('connMsg'), ct = $('connTitle'), hb = $('hdrBtn');
   dot.className = 'dot';
   hb.hidden = true;
   btn.disabled = false;
-  cm.className = isErr ? 'err' : 'muted';
-  setHidden('demoHint', true);
+  cm.className = isErr ? 'err' : '';
+  setHidden('demoHint', DEMO || c !== 'idle');
+  setHidden('connectBtn', c === 'unsupported');
+  setHidden('copyLink', c !== 'unsupported');
+  card.classList.toggle('busy', c === 'connecting');
+  card.classList.toggle('lost', c === 'disconnected');
   var label = DEMO ? ' (demo)' : '';
   switch (c) {
     case 'idle':
       txt.textContent = 'Not connected' + label;
       card.classList.add('show');
       btn.textContent = DEMO ? 'Connect to simulator' : 'Connect';
-      cm.textContent = msg || (DEMO ? 'Demo mode: a built-in simulator stands in for the bridge.' : 'Connect to your Keiser M3 Bridge to begin.');
+      ct.textContent = DEMO ? 'Try it without the bike' : 'Connect your bridge';
+      cm.textContent = msg || (DEMO ? 'Demo mode: a built-in simulator stands in for the bridge.' : 'Turn the bridge on and keep your phone near the bike.');
       break;
     case 'connecting':
       dot.classList.add('busy');
       txt.textContent = 'Connecting' + label;
       card.classList.add('show');
-      btn.textContent = 'Connecting...';
+      btn.textContent = 'Connecting…';
       btn.disabled = true;
-      cm.textContent = msg || 'Connecting...';
+      ct.textContent = DEMO ? 'Try it without the bike' : 'Connect your bridge';
+      cm.textContent = msg || 'Looking for the bridge.';
       break;
     case 'connected':
       state.placeCheck = true;   // [v3.3] see onFlowStatus
@@ -217,7 +224,8 @@ function setConn(c, msg, isErr) {
       txt.textContent = 'Disconnected' + label;
       card.classList.add('show');
       btn.textContent = 'Reconnect';
-      cm.textContent = msg || 'Disconnected.';
+      ct.textContent = 'Bridge disconnected';
+      cm.textContent = msg || 'Keep your phone near the bike, then reconnect.';
       // A calibration in progress: keep its points as an incomplete record (once).
       // Not after it was saved (the v3.3 checkpoint, the down pass, a redo): calEnded is set then.
       if (state.s && state.s.cal !== 0 && !state.calEnded) savePartialCal('connection lost');
@@ -233,12 +241,12 @@ function setConn(c, msg, isErr) {
       state.v34 = false; state.captureMode = ''; state.pressSentAt = 0; state.pressRefused = null;   // [v3.4] asked again (#V)
       state.rereadTries = 0; state.qReread = false; clearTimeout(state.rereadT);
       if (state.sheetGear) { state.sheetGear = 0; if (typeof sheetInert === 'function') sheetInert(false); }   // (#109)
-      state.v35 = false;
+      state.v35 = false; state.v36 = false;
       // [v3.3] the board keeps its placement stream across a drop ('v' toggles it): the first
       // status line after reconnecting decides (onFlowStatus)
       if (was === 'connected' && hadS) state.placeWas = !!state.place;
       state.place = null;
-      state.calSeen = false; state.uncalSince = 0;
+      state.calSeen = false; state.uncalSince = 0; state.offSince = 0;
       state.behind = null; state.fList = null; state.overshoot = null; state.stallSince = 0;
       clearTimeout(state.fTimer);           // (a readback still wanted is asked for again after reconnecting)
       state.checkpointAnswered = 0;         // an answer that may not have gone out: ask again
@@ -261,8 +269,8 @@ function setConn(c, msg, isErr) {
       card.classList.add('show');
       btn.textContent = 'Connect';
       btn.disabled = true;
-      cm.className = 'err';
-      cm.textContent = 'This browser has no Web Bluetooth. Open this page in Bluefy on iPhone, or Chrome on Android/desktop.';
+      ct.textContent = 'Open this page in Bluefy';
+      cm.textContent = 'This browser can’t connect to Bluetooth devices. On iPhone, use the Bluefy app. On Android or a computer, use Chrome.';
       setHidden('demoHint', false);
       break;
   }

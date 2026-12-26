@@ -93,7 +93,8 @@ function onZ(p) {
   logLine('Sweep: lever path ' + fmt(z.pathLen, 1) + ' µT, noise ' + fmt(z.noise, 2) + ' µT, ' +
     (z.spot === 'same' ? 'same spot as last time' : z.spot === 'new' ? 'the board has moved since last time' : 'first calibration here') +
     ', signal ' + (words[z.verdict] || z.verdict) + '.', 'sys');
-  if (z.verdict && z.verdict !== 'ok') toast('Signal ' + (words[z.verdict] || z.verdict) + ': see the Console');
+  // (press mode: the part 2 card says it and stays, renderSweepWarn)
+  if (z.verdict && z.verdict !== 'ok' && !(state.s && state.s.flags.T)) toast('Signal ' + (words[z.verdict] || z.verdict) + ': see the Console');
   return true;
 }
 
@@ -102,7 +103,15 @@ function onZ(p) {
 // ===================================================================
 function renderFlow(active, placing, saved) {
   var f = flowNow();
-  setHidden('crumbs', !f);
+  var btw = !f && betweenGears();   // (between two gears of an Improve pass the title stays, so nothing moves)
+  setHidden('crumbs', !f && !btw);
+  $('topX').style.visibility = btw ? 'hidden' : '';   // (a few seconds while the bridge saves: nothing to leave yet)
+  if (btw) {
+    var bt = '<b>Improve · ' + (state.improving.done || []).length + ' of ' + state.improving.gears + ' done</b>';
+    setHidden('crumbSegs', true); setHidden('crumbL', true);
+    if ($('crumbT').innerHTML !== bt) $('crumbT').innerHTML = bt;
+    $('topTitle').textContent = $('crumbT').textContent;
+  }
   if (f) {
     var rs = state.s && state.s.cal !== 0 && redoPass(state.s.pass);
     var rg = rs ? (state.s.pass === 'rd' ? state.s.step : state.s.step + 1) : 0;
@@ -118,6 +127,8 @@ function renderFlow(active, placing, saved) {
     setHidden('crumbSegs', !part);
     setHidden('crumbL', !part);
     if ($('crumbT').innerHTML !== t) $('crumbT').innerHTML = t;
+    var tt = part ? 'Part ' + part + ' of 3' : title;   // (the page under it has the step's name)
+    if ($('topTitle').textContent !== tt) $('topTitle').textContent = tt;
     $('crumbs').setAttribute('aria-label', part ? 'Part ' + part + ' of 3: ' + title : title);
     var segs = $('crumbSegs').children, labs = $('crumbL').children, upDone = part === 2 && saved;
     for (var i = 0; i < segs.length; i++) {
@@ -136,20 +147,6 @@ function renderFlow(active, placing, saved) {
   $('upContinue').disabled = state.conn !== 'connected' || cpWait;
   var cpText = cpWait ? 'Waiting for the bridge…' : 'Continue down';
   if ($('upContinue').textContent !== cpText) $('upContinue').textContent = cpText;
-  // resume offers on the start screen
-  // (only while the bridge says it is calibrated: not for a new, erased or different bridge)
-  var rec = flowRecord(), show = !active && !placing && !saved && state.v33 && state.conn === 'connected' && !!rec &&
-    !!(state.s && state.s.flags.V) &&
-    (!rec.downDone || !rec.checkDone) && !(state.check && (state.check.phase === 'run' || state.check.flow)) && !state.gearList && !homeListShown() && !state.homeWalk && !state.improving;   // (#58: Start a new calibration hides it)
-  setHidden('calResume', !show);
-  if (show) {
-    setHidden('resumeDown', !!rec.downDone);
-    setHidden('resumeCheck', !!rec.checkDone);
-    var txt = 'Your last calibration (' + fmtDate(rec.at) + ') is saved and ready to ride.' +
-      (!rec.downDone ? ' Coming back down through the gears makes each gear switch where the console does.' : '') +
-      (!rec.checkDone ? ' A short ride checks a few gears against the console.' : '');
-    if ($('resumeText').textContent !== txt) $('resumeText').textContent = txt;
-  }
 }
 
 function isIOS() {
@@ -158,7 +155,7 @@ function isIOS() {
 }
 function openPlace() {
   if (state.conn !== 'connected') { toast('Not connected'); return; }
-  state.place = { x: null };
+  state.place = { x: null, at: Date.now() };
   // placement stream on (swing restarts from zero), unless the board says it already is
   if (!(state.v33 && state.s && state.s.cal === 0 && state.s.flow === 1)) send('v');
   setHidden('lockTip', !isIOS());
@@ -172,6 +169,7 @@ function closePlace(stopStream) {
   if (stopStream && state.conn === 'connected') send('v', true);   // placement stream off
 }
 
+var PLACE_TRY_MS = 12000;   // step 1: time to move the lever before a small swing counts as a weak spot
 function zoneOf(v, z) { return !fin(v) ? 'none' : v >= z.great ? 'great' : v >= z.good ? 'good' : 'weak'; }
 var ZONE_WORD = { none: '', weak: 'Weak', good: 'Good', great: 'Great' };
 function setCapsule(prefix, v, z, text) {
@@ -216,6 +214,9 @@ function renderPlace() {
   } else if (headZone === 'weak') {
     cls = 'weak'; vi = '!'; vt = 'Too close to the magnets';
     vs = 'The sensor is nearly saturated. Move the board a little further away.';
+  } else if (swZone === 'weak' && Date.now() - (state.place.at || 0) < PLACE_TRY_MS) {
+    // (nothing is wrong yet: the swing only grows once the lever has been to the top)
+    vt = 'Move the lever'; vs = 'Slowly all the way up, then all the way back down.';
   } else if (swZone === 'weak') {
     cls = 'weak'; vi = '!'; vt = 'Move closer to the magnets';
     vs = 'Move the lever all the way from the bottom to the top first. If the swing stays low, mount the board closer to the magnets.';
@@ -232,7 +233,7 @@ function renderPlace() {
   if ($('placeVt').textContent !== vt) $('placeVt').textContent = vt;
   if ($('placeVs').textContent !== vs) $('placeVs').textContent = vs;
   $('placeNext').disabled = state.conn !== 'connected';
-  $('placeNext').textContent = cls === 'weak' ? 'Next anyway' : 'Next';
+  $('placeNext').textContent = cls === 'good' ? 'Next' : 'Next anyway';
 }
 
 // ===================================================================
@@ -297,6 +298,9 @@ function fixNext() {
   if (state.review.source === 'improve') state.redoBefore = { gear: itemGear(it), level: gearQuality()[itemGear(it)].level };
   if (it.action === 'guess' && fixGuess(it)) { startEdit('G', it.pass, it.point, fixGuess(it)); return; }   // (#102)
   if (state.improving && state.improving.guessOnly) { state.review.items = []; fixNext(); return; }   // (no redo after a guess)
+  var rl = state.redoLast;
+  state.chainTap = state.v35 && rl && rl.gear === itemGear(it) - 1 && Date.now() - rl.at < 15000 ? itemGear(it) : 0;
+  state.redoLast = null;
   if (state.v35) startEdit('R', 'g', itemGear(it));   // [v3.5] the whole gear, by taps
   else startEdit('R', it.pass, it.point);
 }
@@ -336,6 +340,11 @@ function redoStopped() {
   })();
 }
 
+// [v3.5] an Improve pass is under way and the bridge is saving a gear or starting the next one
+function betweenGears() {
+  return !!(state.v35 && state.improving && !state.improving.guessOnly && state.conn === 'connected' && state.s && !calRunning(state.s) &&
+    reviewItems().length && !state.fixPaused && !state.fixAfter && !state.editErr && !state.redoResult);
+}
 var reviewKey = '';
 function renderReview() {
   var card = $('reviewCard'), items = reviewItems();
@@ -343,8 +352,8 @@ function renderReview() {
   var checkRun = !!state.check && state.check.phase === 'run';
   if (linkBack() && state.dropS && state.dropS.cal !== 0) { setHidden('reviewCard', true); reviewKey = ''; return; }   // (#109: "paused" says it)
   if (state.redoResult && !active && !checkRun) return renderRedoResult(card);
-  var show = !active && !checkRun && items.length > 0 && !state.fixHold && !state.upSaved && !state.place &&   // [v3.3] fixes wait for the down pass
-    !(isV33() && !$('calResume').hidden);   // (#58: and while the start screen offers to pick it up)
+  var show = !active && !checkRun && items.length > 0 && !state.fixHold && !state.upSaved && !state.place;   // [v3.3] fixes wait for the down pass
+  if (betweenGears()) show = false;
   renderFixLinks();
   setHidden('reviewCard', !show);
   if (!show) { reviewKey = ''; return; }
@@ -367,7 +376,7 @@ function renderReview() {
     (picked ? '<p class="rv-t">' + (it.pass === 'u' ? 'Where it starts going up.' : 'Where it starts coming down.') + '</p>'
       : improving && it.why ? '<p class="rv-t">' + esc(it.why) + '</p>'
       : '<p class="rv-t">The bridge checked the saved calibration: <b>' + esc(words) + '</b> ' + esc(why) + '.</p>');
-  if (tired && fixCanRedo(it)) html += '<p class="small muted">It still looks off after ' + tries + ' tries. ' + (guessable ? 'Use the bridge’s best guess, or keep it as it is.' : 'Keep it as it is, or try it again.') + '</p>';
+  if (tired && fixCanRedo(it)) html += '<p class="small muted">It still looks off after ' + tries + ' tries. ' + (guessable ? 'Use the bridge’s best guess, or leave it for now.' : 'Leave it for now, or try it again.') + '</p>';
   else if (!busy) html += '<p class="small muted">Pedal it once more: the screen walks you through it.</p>';
   html += '<div class="btn-stack" style="margin-top:12px">' +
     (tired && guessable
@@ -375,7 +384,7 @@ function renderReview() {
       : '<button class="btn primary wide" type="button" data-review="redo"' + dis + ' aria-label="Redo ' + esc(words) + ' by pedalling">' + (improving && it.gear ? 'Redo it' : 'Redo ' + esc(words.replace(/ \(.*\)$/, ''))) + '</button>') +
     '</div><div class="rv-btns">' +
     (tired || !guessable ? '' : '<button class="btn secondary" type="button" data-review="guess"' + dis + '>Use best guess</button>') +
-    '<button class="btn secondary" type="button" data-review="skip"' + (busy ? ' disabled' : '') + '>' + (tired ? 'Keep it as it is' : 'Skip') + '</button></div>';
+    '<button class="btn secondary" type="button" data-review="skip"' + (busy ? ' disabled' : '') + '>' + (tired ? 'Leave it for now' : 'Skip') + '</button></div>';
   if (items.length > 1) html += '<p class="small muted" style="margin-top:8px">Then ' + (items.length - 1) + ' more to look at.</p>';
   if (busy) html += '<div class="rv-msg busy" role="status">' + (!connected ? 'Connection lost: reconnect to carry on.'
     : state.edit.kind === 'R' ? 'Starting the redo…' : 'Saving the best guess…') + '</div>';
@@ -402,19 +411,19 @@ function renderRedoResult(card) {
   var html = '<h2>' + (good ? 'Gear ' + g + ' looks good now <span class="rv-done" aria-hidden="true">✓</span>'
       : better ? 'Gear ' + g + ' is better' : r.after === 2 ? 'Gear ' + g + ' still needs another look' : 'Gear ' + g + ' is still unsure') + '</h2>';
   if (still) html += '<p class="rv-t">' + esc(gearStory(g).verdict || r.why || '') + '</p><p class="small muted">' +
-    (tries >= FIX_MAX_TRIES ? 'Redone ' + tries + ' times. ' + (guessIt ? 'The bridge’s best guess is probably better than another try.' : 'Another try is unlikely to change it: keep it as it is.')
+    (tries >= FIX_MAX_TRIES ? 'Redone ' + tries + ' times. ' + (guessIt ? 'The bridge’s best guess is probably better than another try.' : 'Another try is unlikely to change it: leave it for now.')
       : 'Redone once.' + (better ? '' : ' Check the console shows gear ' + g + ' at each tap, then try again.')) + '</p>';
   else html += '<p class="small muted">It was ' + (r.before === 2 ? 'red' : 'yellow') + ' before this redo.</p>';
   var btns = [];
   if (good || (better && r.after === 1 && tries < FIX_MAX_TRIES && !mine.length)) btns.push(['next', next, true]);
   else if (tries >= FIX_MAX_TRIES) {
     if (guessIt) btns.push(['guess', 'Use best guess', true]);
-    btns.push(['keep', 'Keep it as it is', !guessIt]);
+    btns.push(['keep', 'Leave it for now', !guessIt]);
     btns.push(['again', 'Try again', false]);
   } else {
     btns.push(['again', 'Try again', true]);
     if (guessIt) btns.push(['guess', 'Use best guess', false]);
-    btns.push(['keep', others.length ? 'Keep it, next gear' : 'Keep it as it is', false]);
+    btns.push(['keep', others.length ? 'Leave it, next gear' : 'Leave it for now', false]);
   }
   html += '<div class="rv-btns">' + btns.map(function (b) {
     return '<button class="btn ' + (b[2] ? 'primary' : 'secondary') + '" type="button" data-review="' + b[0] + '"' + (b[0] === 'next' || b[0] === 'keep' ? '' : dis) + '>' + esc(b[1]) + '</button>';
@@ -447,8 +456,11 @@ function redoResultAct(act) {
 // On the redo screen of a flagged point: small "Use best guess instead" / "Skip" links.
 function renderFixLinks() {
   var it = fixInRedo();
-  setHidden('fixLinks', !it || !!state.fixAfter);
-  setHidden('fixGuess', !it || !fixGuess(it));   // #23: only a gear the bridge flagged has a best guess
+  // [v3.5] only Skip, and only with more gears to come (one gear: the x). The best guess is on the gear's sheet.
+  var tapRedo = !!it && !!state.s && gearPass(state.s.pass);
+  var more = !!it && reviewItems().some(function (x) { return itemGear(x) !== itemGear(it); });
+  setHidden('fixLinks', !it || !!state.fixAfter || (tapRedo && !more));
+  setHidden('fixGuess', !it || tapRedo || !fixGuess(it));   // #23: only a gear the bridge flagged has a best guess
   $('fixGuess').disabled = state.conn !== 'connected';
   $('fixSkip').disabled = state.conn !== 'connected';
 }

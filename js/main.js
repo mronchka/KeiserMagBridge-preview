@@ -14,7 +14,7 @@ function applyTheme(t) {
   document.documentElement.setAttribute('data-theme', t);
   $('metaScheme').content = t;
   $('metaTheme').content = t === 'light' ? '#f2f2f7' : '#000000';
-  $('themeBtn').setAttribute('aria-label', t === 'light' ? 'Switch to dark mode' : 'Switch to light mode');
+  $('themeBtn').setAttribute('aria-checked', t === 'light' ? 'false' : 'true');
 }
 applyTheme(document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark');
 $('themeBtn').addEventListener('click', function () {
@@ -22,21 +22,26 @@ $('themeBtn').addEventListener('click', function () {
   applyTheme(t);
   try { localStorage.setItem('m3theme', t); } catch (e) {}
 });
-Array.prototype.forEach.call(document.querySelectorAll('nav button'), function (b) {
+Array.prototype.forEach.call(document.querySelectorAll('nav button, .row[data-view], .back'), function (b) {
   b.addEventListener('click', function () { showView(b.getAttribute('data-view')); });
 });
 $('goCal').addEventListener('click', function () { showView('cal'); });
 
 $('calStart').addEventListener('click', function () {
   state.chapterUpSeen = false;   // (#107: a new calibration from this page: the part 2 card again)
-  if (state.v33) { openPlace(); return; }   // [v3.3] step 1 first: find a good spot (Next starts the run)
+  if (state.v33 && !sameSpot()) { openPlace(); return; }   // [v3.3] step 1 first: find a good spot (Next starts the run)
   onCalStarted();
   send('c');
+  render();
 });
 // [v3.3] step 1 -> step 2: placement stream off, start the calibration
 $('placeNext').addEventListener('click', function () {
   state.chapterUpSeen = false;
   closePlace(true);
+  // the bridge was moved: say so before 'c', so nothing from the old spot steers the new points
+  // (homeWalk: not if the rider backed out of that start over)
+  if (state.movedStart && state.homeWalk) sendCmd('#M');
+  state.movedStart = false;
   onCalStarted();
   send('c');
   render();
@@ -61,18 +66,19 @@ $('upLater').addEventListener('click', function () {
   state.upSaved = false;
   state.fixHold = false;
   if (reviewItems().length) state.fixPaused = true;   // flagged gears wait on their card
+  if (state.v36) { state.homeRead = false; state.homeAsked = false; state.homeTries = 0; state.ownRead = true; }   // [v3.6] the stored points are averages: the hub reads them
+  state.review = null;   // (the hub shows them, with the way down as its first row)
+  if (state.view === 'cal') showView('ride');   // "Ride now"
   render();
 });
-$('resumeDown').addEventListener('click', sendDownCmd);
-$('resumeNew').addEventListener('click', calibrateAgain);   // #58: the walkthrough (and Start) instead
-$('resumeCheck').addEventListener('click', function () { state.checkDone = false; startGearCheck(); });
+$('suCarryOn').addEventListener('click', sendDownCmd);   // (only while the hub can't show: its row does this)
 $('staleReload').addEventListener('click', function () { location.reload(); });
 $('btnCapture').addEventListener('click', function () { send('n'); });
-$('btnUndo').addEventListener('click', function () { send('u'); });
+function undoTap() { state.saveAt = Date.now(); send('u'); }   // (#13: coming down, the bridge saves on an undo)
+$('btnUndo').addEventListener('click', undoTap);
 $('btnRedo').addEventListener('click', function () { send('u'); });   // [v3.1] cal=5: redo the questioned point
 $('btnKeep').addEventListener('click', function () { send('n'); });   // [v3.1] cal=5: capture anyway
 $('btnConfirm').addEventListener('click', function () {
-  if (state.v33 && state.s && state.s.flow === 3) { state.sweepNexts++; render(); }   // [v3.3] sweep: up, then down
   send('n');
 });
 $('btnRelearn').addEventListener('click', function () { send('l'); });
@@ -81,10 +87,25 @@ $('autoToggle').addEventListener('click', function () {
   if (state.v34) { var m = state.s && state.s.flags.A ? 'press' : 'auto'; setCapturePref(m); sendCmd('#A,' + m); return; }
   send('a');
 });
+// sound cues: iOS only lets a page make sound from a tap, and stops it when the screen locks, so any tap wakes it
+document.addEventListener('click', function () { if (soundOn()) unlockAudio(); }, true);
+$('soundToggle').addEventListener('click', toggleSound);
+$('soundToggle2').addEventListener('click', toggleSound);
+renderSoundToggles();
 // [v3.4] press to capture: a tap on the circle (or Enter / Space on it) is the press
 function pressDisc() {
   if (!state.discTap || !state.s) return;
-  if (Date.now() - (state.pressSentAt || 0) < 600) return;   // (a double tap is one press)
+  if (state.sweepTap) {   // [v3.3] the sweep: at the top, then at the bottom. One tap each: the next one waits for the bridge to change direction
+    if (state.sweepSent && Date.now() - state.sweepSent.at < 1500) return;
+    state.sweepSent = { pass: state.s.pass, at: Date.now() };
+    state.sweepNexts++;
+    send('n');
+    render();
+    return;
+  }
+  if (state.s.flags.I) return;   // (measuring already)
+  if (state.pressSentAt && state.pressKey === state.s.pass + state.s.step && Date.now() - state.pressSentAt < PRESS_WAIT_MS) return;   // (the same press, tapped again)
+  if (Date.now() - (state.pressSentAt || 0) < 600) return;
   state.pressSentAt = Date.now(); state.pressKey = state.s.pass + state.s.step;
   send('n');
   render();
@@ -101,19 +122,21 @@ function disarmCancel() {
   b.classList.remove('armed');
   b.textContent = 'CANCEL';
   $('topX').classList.remove('armed');
+  if (state.s) setTimeout(render, 0);
 }
 function cancelTap() {
   var b = $('btnCancel');
   if (Date.now() < cancelArmedUntil && Date.now() > cancelArmedUntil - 2600) {   // (#61: not within 0.4 s: a double-tap)
     clearTimeout(cancelTimer);
     disarmCancel();
-    if (state.s && state.s.pass === 'd' && state.s.cal !== 7) state.stopSent = true;   // ends the down pass (K): no auto step 6
-    send('x');
+    if (canFinishDown(state.s)) { state.stopSent = true; send('s'); }   // ends the down pass and saves it (K): no auto step 6
+    else send('x');
   } else {
     cancelArmedUntil = Date.now() + 3000;
     b.classList.add('armed');
     b.textContent = 'TAP AGAIN TO STOP';
     $('topX').classList.add('armed');
+    render();
     clearTimeout(cancelTimer);
     cancelTimer = setTimeout(disarmCancel, 3000);
   }
@@ -129,7 +152,7 @@ $('topX').addEventListener('click', function () {
   else if (state.check && state.check.phase === 'offer') $('rckSkip').click();
   else if (state.gearList) finishGearList();
 });
-$('topUndo').addEventListener('click', function () { if (!$('btnUndo').disabled) send('u'); });
+$('topUndo').addEventListener('click', function () { if (!$('btnUndo').disabled) undoTap(); });
 
 $('resultCard').addEventListener('click', function (ev) {
   var t = ev.target;
@@ -137,10 +160,6 @@ $('resultCard').addEventListener('click', function (ev) {
   if (t && t.closest && t.closest('[data-dismiss]')) { state.resultHidden = true; renderResult(); renderBadge(); }
 });
 
-// [v3.2] down pass: skip the rest and save (s), second tap confirms
-$('btnSkipDown').addEventListener('click', function () {
-  twoTap($('btnSkipDown'), 'Tap again to finish now', function () { state.stopSent = true; send('s'); });
-});
 
 // [v3.2] review card
 $('reviewCard').addEventListener('click', function (ev) {
@@ -223,11 +242,8 @@ $('glGrid').addEventListener('click', function (ev) {
   renderGearList();
 });
 // Setup: the welcome and the plan, the intro card, the hub, the gear sheet
-function suTop() { var mn = document.querySelector('main'); if (mn) mn.scrollTop = 0; }
 function suFocus(id) { var el = $(id); if (el && el.focus) el.focus(); }
-$('suGo').addEventListener('click', function () { setupPage = 'plan'; render(); suTop(); suFocus('suPlanT'); });
 $('suNotNow').addEventListener('click', function () { showView('ride'); render(); });
-$('suBack').addEventListener('click', function () { if (state.homeWalk) state.homeWalk = false; else setupPage = 'welcome'; render(); suTop(); suFocus('suWelcomeT'); });
 $('suStart').addEventListener('click', function () { $('calStart').click(); });
 $('suBackHome').addEventListener('click', function () { state.homeWalk = false; render(); });
 $('chapterGo').addEventListener('click', function () { state.chapterUpSeen = true; render(); suFocus('calHead'); });
@@ -240,6 +256,7 @@ document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && 
 $('gearSheet').addEventListener('click', function (ev) { if (ev.target === $('gearSheet')) closeGearSheet(); });
 $('gsRedo').addEventListener('click', sheetRedo);
 $('gsGuess').addEventListener('click', sheetGuess);
+$('gsKeep').addEventListener('click', sheetKeep);
 $('gsCheck').addEventListener('click', sheetCheck);
 $('glImprove').addEventListener('click', function () {
   var gl = state.gearList || (homeListShown() ? { sel: state.homeSel || 0 } : null);
@@ -276,9 +293,9 @@ $('onbBack').addEventListener('click', function () { onbGo(-1); });
   $('onb').addEventListener('pointercancel', function () { x0 = null; });
 })();
 $('saveStored').addEventListener('click', requestStoredCal);
-$('goSaved').addEventListener('click', function () {
-  showView('diag');
-  try { $('savedCard').scrollIntoView({ block: 'start' }); } catch (e) {}
+$('copyLink').addEventListener('click', function () {
+  var url = location.href.split('?')[0];
+  try { navigator.clipboard.writeText(url).then(function () { toast('Copied. Paste it in Bluefy.'); }, function () { toast(url); }); } catch (e) { toast(url); }
 });
 
 // Diagnose
@@ -325,6 +342,8 @@ var startView = 'ride';
 try { startView = localStorage.getItem('m3bridge.view') || 'ride'; } catch (e) {}
 loadRecords();
 showView(startView);
+$('pageVer').textContent = 'Page ' + APP_BUILD;
+drawSegs('upSegs', SEG_N, 'ok');
 renderPoints();
 renderResult();
 renderSaved();
